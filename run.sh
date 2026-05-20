@@ -239,6 +239,7 @@ show_summary() {
 # ─── Главное меню ─────────────────────────────────────────────
 main_menu() {
   banner
+  screen_status
   separator
   echo -e "  ${W}Меню:${N}"
   echo ""
@@ -246,6 +247,8 @@ main_menu() {
   echo -e "  ${G}2)${N} Настроить и запустить"
   echo -e "  ${G}3)${N} Только пересобрать бинарь"
   echo -e "  ${G}4)${N} Показать сохранённый конфиг"
+  echo -e "  ${G}5)${N} Подключиться к запущенной сессии"
+  echo -e "  ${G}6)${N} Остановить сессию"
   echo -e "  ${R}0)${N} Выход"
   echo ""
   separator
@@ -284,6 +287,28 @@ main_menu() {
       read -r
       main_menu
       ;;
+    5)
+      if screen -ls 2>/dev/null | grep -q "$SCREEN_SESSION"; then
+        ok "Подключаюсь к сессии '${SCREEN_SESSION}'..."
+        echo -e "  ${B}Отсоединиться: Ctrl+A, затем D${N}"
+        sleep 1
+        screen -r "$SCREEN_SESSION"
+      else
+        warn "Активных сессий нет."
+        sleep 1
+      fi
+      main_menu
+      ;;
+    6)
+      if screen -ls 2>/dev/null | grep -q "$SCREEN_SESSION"; then
+        screen -S "$SCREEN_SESSION" -X quit
+        ok "Сессия '${SCREEN_SESSION}' остановлена."
+      else
+        warn "Нет активной сессии '${SCREEN_SESSION}'."
+      fi
+      sleep 1
+      main_menu
+      ;;
     0) echo -e "\n  ${C}Пока.${N}\n"; exit 0 ;;
     *)
       warn "Неверный выбор."
@@ -314,6 +339,40 @@ configure_and_run() {
   fi
 }
 
+# ─── Screen / защита от дисконнекта ──────────────────────────
+SCREEN_SESSION="vless-burn"
+
+ensure_screen() {
+  if command -v screen &>/dev/null; then
+    return 0
+  fi
+  warn "screen не найден — устанавливаю..."
+  if [[ $EUID -eq 0 ]]; then
+    apt-get install -y screen &>/dev/null || yum install -y screen &>/dev/null || true
+  else
+    sudo apt-get install -y screen &>/dev/null || sudo yum install -y screen &>/dev/null || true
+  fi
+  command -v screen &>/dev/null && return 0
+  warn "screen не удалось установить — запускаю без него."
+  return 1
+}
+
+# Вернуть 0 если мы уже внутри screen-сессии
+inside_screen() {
+  [[ -n "${STY:-}" ]]
+}
+
+# Показать статус screen-сессии в меню
+screen_status() {
+  if inside_screen; then
+    echo -e "  ${G}[screen]${N} Вы внутри сессии: ${STY}"
+  elif screen -ls 2>/dev/null | grep -q "$SCREEN_SESSION"; then
+    echo -e "  ${Y}[screen]${N} Сессия ${SCREEN_SESSION} уже запущена (подключиться: screen -r ${SCREEN_SESSION})"
+  else
+    echo -e "  ${B}[screen]${N} Нет активных сессий."
+  fi
+}
+
 # ─── Запуск бернера ──────────────────────────────────────────
 run_burn() {
   # Пересобрать если бинарь не существует или исходник новее
@@ -322,12 +381,63 @@ run_burn() {
   fi
 
   show_summary
+
+  # Если уже внутри screen — просто запускаем
+  if inside_screen; then
+    ok "Уже внутри screen (${STY}). Запускаю..."
+    echo ""
+    trap 'echo -e "\n\n  ${Y}Остановлено.${N}\n"; exit 0' INT TERM
+    "$BINARY" "$VLESS_URI" "$WORKERS"
+    return
+  fi
+
+  # Предлагаем screen
+  if ensure_screen; then
+    separator
+    echo -e "  ${W}Защита от дисконнекта (screen)${N}"
+    echo ""
+    echo -e "  ${G}1)${N} Запустить в screen  ${B}← рекомендуется${N}"
+    echo -e "       Если SSH оборвётся — процесс продолжит работать."
+    echo -e "       Вернуться: ${W}screen -r ${SCREEN_SESSION}${N}"
+    echo -e "  ${G}2)${N} Запустить в текущем терминале"
+    echo ""
+    ask "Выбор [1/2]: "
+    read -r screen_choice
+    echo ""
+
+    if [[ "${screen_choice}" != "2" ]]; then
+      # Убиваем старую сессию с тем же именем если есть
+      screen -S "$SCREEN_SESSION" -X quit &>/dev/null || true
+      sleep 0.3
+
+      ok "Запускаю в screen-сессии '${SCREEN_SESSION}'..."
+      # Передаём конфиг через переменные окружения внутрь screen
+      screen -dmS "$SCREEN_SESSION" bash -c \
+        "VLESS_URI='${VLESS_URI}' WORKERS='${WORKERS}' '${BASH_SOURCE[0]}' '${VLESS_URI}' '${WORKERS}'; exec bash"
+
+      sleep 0.5
+      if screen -ls | grep -q "$SCREEN_SESSION"; then
+        ok "Сессия запущена!"
+        separator
+        echo -e "  ${W}Управление:${N}"
+        echo -e "  Подключиться:  ${C}screen -r ${SCREEN_SESSION}${N}"
+        echo -e "  Список сессий: ${C}screen -ls${N}"
+        echo -e "  Отсоединиться: ${C}Ctrl+A, затем D${N}"
+        echo -e "  Убить сессию:  ${C}screen -S ${SCREEN_SESSION} -X quit${N}"
+        separator
+      else
+        err "screen не запустился. Пробую без него..."
+        trap 'echo -e "\n\n  ${Y}Остановлено.${N}\n"; exit 0' INT TERM
+        "$BINARY" "$VLESS_URI" "$WORKERS"
+      fi
+      return
+    fi
+  fi
+
+  # Запуск в текущем терминале
   ok "Запуск... Ctrl+C для остановки."
   echo ""
-
-  # Trap для красивого завершения
   trap 'echo -e "\n\n  ${Y}Остановлено.${N}\n"; exit 0' INT TERM
-
   "$BINARY" "$VLESS_URI" "$WORKERS"
 }
 
