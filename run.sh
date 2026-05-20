@@ -49,21 +49,102 @@ load_config() {
   return 1
 }
 
-# ─── Сборка бинаря ───────────────────────────────────────────
-build_binary() {
-  info "Сборка бинаря..."
-  if ! command -v go &>/dev/null; then
-    err "Go не найден. Установи: https://go.dev/dl/"
+# ─── Установка Go ────────────────────────────────────────────
+GO_INSTALL_DIR="/usr/local"
+GO_VERSION="1.22.4"   # минимум — можно поднять
+
+install_go() {
+  info "Устанавливаю Go ${GO_VERSION}..."
+
+  # Определяем архитектуру
+  local arch
+  case "$(uname -m)" in
+    x86_64)  arch="amd64" ;;
+    aarch64) arch="arm64" ;;
+    armv*)   arch="armv6l" ;;
+    *)
+      err "Неизвестная архитектура: $(uname -m)"
+      exit 1
+      ;;
+  esac
+
+  local tarball="go${GO_VERSION}.linux-${arch}.tar.gz"
+  local url="https://go.dev/dl/${tarball}"
+  local tmp="/tmp/${tarball}"
+
+  # Скачиваем
+  info "Скачиваю ${url}"
+  if command -v curl &>/dev/null; then
+    curl -fsSL "$url" -o "$tmp"
+  elif command -v wget &>/dev/null; then
+    wget -q "$url" -O "$tmp"
+  else
+    err "Нужен curl или wget."
     exit 1
   fi
+
+  # Распаковываем (нужен sudo или root)
+  info "Распаковываю в ${GO_INSTALL_DIR}..."
+  if [[ $EUID -eq 0 ]]; then
+    rm -rf "${GO_INSTALL_DIR}/go"
+    tar -C "$GO_INSTALL_DIR" -xzf "$tmp"
+  else
+    sudo rm -rf "${GO_INSTALL_DIR}/go"
+    sudo tar -C "$GO_INSTALL_DIR" -xzf "$tmp"
+  fi
+  rm -f "$tmp"
+
+  # Добавляем в PATH текущей сессии
+  export PATH="${GO_INSTALL_DIR}/go/bin:${PATH}"
+
+  # Прописываем в профиль если ещё нет
+  local profile_line='export PATH="/usr/local/go/bin:$PATH"'
+  for f in "$HOME/.bashrc" "$HOME/.profile"; do
+    if [[ -f "$f" ]] && ! grep -q '/usr/local/go/bin' "$f"; then
+      echo "$profile_line" >> "$f"
+      info "Добавлено в ${f}"
+    fi
+  done
+
+  ok "Go ${GO_VERSION} установлен: $(go version)"
+}
+
+ensure_go() {
+  # Ищем go в PATH или стандартных местах
+  if ! command -v go &>/dev/null; then
+    if [[ -x "/usr/local/go/bin/go" ]]; then
+      export PATH="/usr/local/go/bin:${PATH}"
+    fi
+  fi
+
+  if command -v go &>/dev/null; then
+    return 0
+  fi
+
+  # Go не найден — предлагаем установить
+  warn "Go не найден в системе."
+  ask "Установить Go ${GO_VERSION} автоматически? [Y/n]: "
+  read -r ans
+  if [[ "${ans,,}" == "n" ]]; then
+    err "Go обязателен. Установи вручную: https://go.dev/dl/"
+    exit 1
+  fi
+
+  install_go
+}
+
+# ─── Сборка бинаря ───────────────────────────────────────────
+build_binary() {
+  ensure_go
+  local GO_VER
   GO_VER=$(go version | awk '{print $3}')
-  info "Go: ${GO_VER}"
+  info "Сборка бинаря... (Go: ${GO_VER})"
 
   cd "$SCRIPT_DIR"
-  if go build -o "$BINARY" . 2>&1; then
+  if go build -o "$BINARY" .; then
     ok "Собрано: ${BINARY}"
   else
-    err "Ошибка сборки. Смотри вывод выше."
+    err "Ошибка сборки."
     exit 1
   fi
   cd - >/dev/null
